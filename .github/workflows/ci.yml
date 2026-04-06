@@ -48,7 +48,7 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Capture commit info
         run: |
@@ -179,7 +179,7 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download AWS summary
         uses: actions/download-artifact@v4
@@ -221,7 +221,7 @@ jobs:
           repositories: platform-gitops
 
       - name: Checkout platform-gitops
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: multicloud-failover/platform-gitops
           ref: main
