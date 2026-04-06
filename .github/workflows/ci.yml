@@ -1,0 +1,307 @@
+name: CI - Build and Publish Images
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      gcp_project_id:
+        description: "GCP project ID (optional override for GAR push)"
+        required: false
+        type: string
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REGISTRY: 396350191448.dkr.ecr.ap-northeast-2.amazonaws.com
+  ECR_REPOSITORY: petclinic
+  GCP_PROJECT_ID: ${{ inputs.gcp_project_id || vars.GCP_PROJECT_ID || secrets.GCP_PROJECT_ID }}
+  GAR_LOCATION: asia-northeast3
+  GAR_REPOSITORY: petclinic
+  GAR_IMAGE: petclinic
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+
+    name: "Build and push (${{ matrix.cloud }})"
+    runs-on:
+      - self-hosted
+      - ${{ matrix.runner_label }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cloud: aws
+            runner_label: aws-default
+          - cloud: gcp
+            runner_label: gcp-default
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Capture commit info
+        run: |
+          commit_subject=$(git log -1 --pretty=%s)
+          commit_subject=${commit_subject//|/\\|}
+          echo "COMMIT_SUBJECT=${commit_subject}" >> "$GITHUB_ENV"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: 'maven'
+
+      - name: Compute image tags
+        run: |
+          version=$(./mvnw help:evaluate -Dexpression=project.version -q -DforceStdout)
+          echo "Maven project.version=${version}"
+
+          base_version=${version%-SNAPSHOT}
+          short_sha="${GITHUB_SHA::8}"
+
+          if [ "${{ matrix.cloud }}" = "aws" ]; then
+            image_tag="A-${base_version}-${short_sha}"
+            image_base="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+          else
+            : "${GCP_PROJECT_ID:?Missing GCP_PROJECT_ID (set workflow input, GitHub var, or secret)}"
+            image_tag="G-${base_version}-${short_sha}"
+            image_base="${GAR_LOCATION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GAR_REPOSITORY}/${GAR_IMAGE}"
+          fi
+
+          echo "BASE_VERSION=${base_version}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${short_sha}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${image_tag}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG_LATEST=latest" >> "$GITHUB_ENV"
+          echo "IMAGE_BASE=${image_base}" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials (OIDC)
+        if: matrix.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::396350191448:role/--GitHubActionsPetclinicRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: matrix.cloud == 'aws'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: matrix.cloud == 'gcp'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Set up gcloud
+        if: matrix.cloud == 'gcp'
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for GAR
+        if: matrix.cloud == 'gcp'
+        run: |
+          gcloud auth configure-docker "${GAR_LOCATION}-docker.pkg.dev" --quiet
+
+      - name: Update application version
+        run: |
+          echo "Setting application version to ${IMAGE_TAG} for ${{ matrix.cloud }} image"
+          sed -i "s/^app.version=.*/app.version=${IMAGE_TAG}/" src/main/resources/application.properties
+
+      - name: Capture build start time
+        run: |
+          echo "BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Build, tag, and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: build-test/Dockerfile.jvm-jlink
+          push: true
+          tags: |
+            ${{ env.IMAGE_BASE }}:${{ env.IMAGE_TAG }}
+            ${{ env.IMAGE_BASE }}:${{ env.IMAGE_TAG_LATEST }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Capture build duration
+        if: always()
+        run: |
+          end_epoch=$(date +%s)
+          duration=$((end_epoch - BUILD_START_EPOCH))
+          printf -v duration_hms '%02d:%02d:%02d' $((duration/3600)) $(((duration%3600)/60)) $((duration%60))
+          echo "BUILD_DURATION=${duration_hms}" >> "$GITHUB_ENV"
+
+      - name: Write summary row
+        if: always()
+        run: |
+          if [ "${{ matrix.cloud }}" = "aws" ]; then
+            image_name_tag="${ECR_REPOSITORY}:${IMAGE_TAG}"
+          else
+            image_name_tag="${GAR_IMAGE}:${IMAGE_TAG}"
+          fi
+          printf '| %s | %s | %s | %s |\n' \
+            "${{ matrix.cloud }}" \
+            "${COMMIT_SUBJECT}" \
+            "${image_name_tag}" \
+            "${BUILD_DURATION}" \
+            > "build-summary-${{ matrix.cloud }}.md"
+
+      - name: Upload summary row
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-summary-${{ matrix.cloud }}
+          path: build-summary-${{ matrix.cloud }}.md
+
+  update-gitops:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download AWS summary
+        uses: actions/download-artifact@v4
+        with:
+          name: build-summary-aws
+          path: build-summaries
+
+      - name: Download GCP summary
+        uses: actions/download-artifact@v4
+        with:
+          name: build-summary-gcp
+          path: build-summaries
+
+      - name: Compute image tags
+        run: |
+          : "${GCP_PROJECT_ID:?Missing GCP_PROJECT_ID (set workflow input, GitHub var, or secret)}"
+
+          version=$(./mvnw help:evaluate -Dexpression=project.version -q -DforceStdout)
+          echo "Maven project.version=${version}"
+
+          base_version=${version%-SNAPSHOT}
+          short_sha="${GITHUB_SHA::8}"
+
+          aws_version="A-${base_version}-${short_sha}"
+          gcp_version="G-${base_version}-${short_sha}"
+
+          echo "AWS_IMAGE_TAG=${aws_version}" >> "$GITHUB_ENV"
+          echo "GCP_IMAGE_TAG=${gcp_version}" >> "$GITHUB_ENV"
+          echo "ECR_IMAGE_BASE=${ECR_REGISTRY}/${ECR_REPOSITORY}" >> "$GITHUB_ENV"
+          echo "GAR_IMAGE_BASE=${GAR_LOCATION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GAR_REPOSITORY}/${GAR_IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.ORG_APP_ID }}
+          private-key: ${{ secrets.ORG_APP_PRIVATE_KEY }}
+          owner: multicloud-failover
+          repositories: platform-gitops
+
+      - name: Checkout platform-gitops
+        uses: actions/checkout@v4
+        with:
+          repository: multicloud-failover/platform-gitops
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+          path: platform-gitops
+
+      - name: Update GitOps manifests
+        run: |
+          set -euo pipefail
+
+          AWS_MANIFEST_REL="aws/20-petclinic-Deployments-mysql.yaml"
+          GCP_MANIFEST_REL="gcp/20-petclinic-Deployments-mysql.yaml"
+          AWS_MANIFEST="platform-gitops/${AWS_MANIFEST_REL}"
+          GCP_MANIFEST="platform-gitops/${GCP_MANIFEST_REL}"
+
+          if [ ! -f "$AWS_MANIFEST" ]; then
+            echo "Missing AWS manifest: $AWS_MANIFEST"
+            exit 1
+          fi
+
+          if [ ! -f "$GCP_MANIFEST" ]; then
+            echo "Missing GCP manifest: $GCP_MANIFEST"
+            exit 1
+          fi
+
+          sed -i -E "s|^(\\s*image:\\s*).*|\\1${ECR_IMAGE_BASE}:${AWS_IMAGE_TAG}|" "$AWS_MANIFEST"
+          sed -i -E "s|^(\\s*image:\\s*).*|\\1${GAR_IMAGE_BASE}:${GCP_IMAGE_TAG}|" "$GCP_MANIFEST"
+
+          if [ -z "$(git -C platform-gitops status --porcelain)" ]; then
+            echo "No GitOps changes to commit."
+            echo "GITOPS_CHANGED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          echo "GITOPS_CHANGED=true" >> "$GITHUB_ENV"
+          echo "GITOPS_BRANCH=ci/petclinic-image-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+
+      - name: Create GitOps pull request
+        id: create-gitops-pr
+        if: env.GITOPS_CHANGED == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          path: platform-gitops
+          branch: ${{ env.GITOPS_BRANCH }}
+          base: main
+          delete-branch: true
+          commit-message: "chore(petclinic): update image tags to ${AWS_IMAGE_TAG} / ${GCP_IMAGE_TAG}"
+          title: "chore(petclinic): update image tags to ${AWS_IMAGE_TAG} / ${GCP_IMAGE_TAG}"
+          body: |
+            Automated GitOps update from `${{ github.repository }}`.
+
+            Source commit: `${{ github.sha }}`
+
+            Updated manifests:
+            - `aws/20-petclinic-Deployments-mysql.yaml`
+            - `gcp/20-petclinic-Deployments-mysql.yaml`
+
+            New image tags:
+            - AWS: `${{ env.ECR_IMAGE_BASE }}:${{ env.AWS_IMAGE_TAG }}`
+            - GCP: `${{ env.GAR_IMAGE_BASE }}:${{ env.GCP_IMAGE_TAG }}`
+
+            Review focus:
+            - image tag changes only
+            - no runtime manifest changes beyond the image field
+          author: github-actions[bot] <github-actions[bot]@users.noreply.github.com>
+          committer: github-actions[bot] <github-actions[bot]@users.noreply.github.com>
+
+      - name: Write workflow summary
+        if: always()
+        run: |
+          {
+            echo "## CI Summary"
+            echo ""
+            echo "| Cloud | Commit | Image | Build time |"
+            echo "| --- | --- | --- | --- |"
+            cat build-summaries/build-summary-aws.md
+            cat build-summaries/build-summary-gcp.md
+            if [ -n "${{ steps.create-gitops-pr.outputs.pull-request-url }}" ]; then
+              echo ""
+              echo "GitOps PR: ${{ steps.create-gitops-pr.outputs.pull-request-url }}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

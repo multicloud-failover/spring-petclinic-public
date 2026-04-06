@@ -1,0 +1,38 @@
+# --------------------
+# 1. Build stage: GraalVM JDK 25 (musl-capable)
+# --------------------
+FROM ghcr.io/graalvm/native-image-community:25.0.1-muslib-ol9 AS build
+
+# Install Maven (GraalVM base image uses microdnf)
+RUN microdnf install -y maven git && microdnf clean all
+
+WORKDIR /workspace
+
+# Copy project
+COPY . .
+
+# Just in case on host: ensure wrapper is executable
+RUN chmod +x mvnw
+
+# Build native executable using Maven profile "native"
+# native-maven-plugin will now be invoked WITH:
+#   --static --libc=musl  (from pom.xml buildArgs)
+RUN ./mvnw -Pnative -DskipTests -Dcheckstyle.skip=true native:compile
+
+# --------------------
+# 2. Runtime stage: tiny Alpine with static binary
+# --------------------
+FROM alpine:3.22
+
+# Non-root user
+RUN addgroup -S app && adduser -S app -G app
+USER app
+
+WORKDIR /app
+
+# Copy the fully static native binary
+COPY --from=build /workspace/target/spring-petclinic /app/app
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/app"]
